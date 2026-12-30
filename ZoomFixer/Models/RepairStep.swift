@@ -4,7 +4,6 @@ import Foundation
 enum RepairCategory: String, CaseIterable {
     case systemDiagnostic = "System Diagnostic"
     case networkDiagnostic = "Network Diagnostic"
-    case macSpoofing = "MAC Address"
     case zoomRepair = "Zoom Repair"
     case postInstall = "Post-Install"
 }

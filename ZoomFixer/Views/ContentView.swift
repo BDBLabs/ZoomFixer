@@ -165,7 +165,7 @@ struct ContentView: View {
 
             GroupBox("Sandbox Zoom (Docker)") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Run Zoom inside an isolated Linux container to appear as a fresh device. Requires Docker Desktop. Connect via browser (noVNC) at http://localhost:6080/vnc.html or VNC on localhost:5901.")
+                    Text("Run Zoom inside an isolated Linux container to appear as a fresh device. Requires Docker Desktop. The sandbox listens on this Mac only: connect via browser (noVNC) at http://localhost:6080/vnc.html or VNC on localhost:5901 with the password shown below after launch.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .textSelection(.enabled)

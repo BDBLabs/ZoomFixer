@@ -38,7 +38,7 @@ The app requests elevation when needed (DNS reset, installer, permissions) via a
   ```bash
   bash Scripts/run-zoom-docker.sh
   ```
-  Connect via browser (noVNC) at http://localhost:6080/vnc.html or with a VNC client on localhost:5901.
+  Connect via browser (noVNC) at http://localhost:6080/vnc.html or with a VNC client on localhost:5901. Both ports are published on 127.0.0.1 only, and VNC needs a password: the script prints a new one each launch (set `VNC_PASSWORD` to choose your own; only the first 8 characters count).
 
 ## Notes
 - Target macOS 12.0+.
@@ -46,6 +46,8 @@ The app requests elevation when needed (DNS reset, installer, permissions) via a
 - Docker sandbox requires Docker Desktop running; the app’s “Launch Docker Sandbox” button builds/starts the same image on demand and logs progress.
 - In-app Docker helpers: “One-click Sandbox” will try to install Docker via Homebrew (if present), start Docker Desktop, and then launch the sandbox. “Re-check Docker” validates CLI/daemon availability; “Install via Homebrew” runs `brew install --cask docker` (requires Homebrew); “Install Docker” opens the Docker Desktop download page.
 - The app continues after individual step failures and surfaces warnings at the end of the run.
+- Administrator steps run one fixed helper (`ZoomFixer/Helpers/PrivilegedHelper.swift`) with values passed as separate arguments; nothing is spliced into AppleScript or shell code. Hosts-file repairs keep a backup at `/etc/hosts.zoomfixer.bak`.
+- ZoomFixer does not change your Mac's MAC address. Use the Docker sandbox when Zoom needs to see a fresh device.
 
 ## Windows MSI (repair tool)
 - PowerShell script: `ZoomFixer.Windows/FixZoom1132.ps1` (self-elevating, clears Zoom data, flushes DNS, downloads + installs latest MSI).

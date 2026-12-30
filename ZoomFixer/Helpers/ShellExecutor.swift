@@ -73,18 +73,21 @@ struct ShellExecutor: Sendable {
         self.registry = registry
     }
 
+    /// Runs an unprivileged command through `bash -lc`. Only pass fixed
+    /// command text here; anything that needs administrator rights goes
+    /// through `runAdmin(_:)` instead.
     func run(
         _ command: String,
-        requireAdmin: Bool = false,
         allowFailure: Bool = false,
+        environment: [String: String] = [:],
         onLine: ((String) -> Void)? = nil
     ) async throws -> ShellResult {
-        let executable = requireAdmin ? "/usr/bin/osascript" : "/bin/bash"
-        let arguments: [String] = requireAdmin
-            ? ["-e", PrivilegedHelper.makeScript(for: command)]
-            : ["-lc", command]
-
-        let result = try await runProcess(executable: executable, arguments: arguments, onLine: onLine)
+        let result = try await runProcess(
+            executable: "/bin/bash",
+            arguments: ["-lc", command],
+            environment: environment,
+            onLine: onLine
+        )
 
         if result.exitCode != 0 && !allowFailure {
             throw ShellError.commandFailed(command: command, code: result.exitCode, output: result.output)
@@ -93,11 +96,36 @@ struct ShellExecutor: Sendable {
         return result
     }
 
+    /// Runs one of the fixed administrator actions. Values travel as separate
+    /// process arguments and are shell-quoted by AppleScript, so no part of
+    /// the request is ever parsed as AppleScript or shell code.
+    func runAdmin(
+        _ action: AdminAction,
+        allowFailure: Bool = false,
+        onLine: ((String) -> Void)? = nil
+    ) async throws -> ShellResult {
+        let arguments = try PrivilegedHelper.osascriptArguments(for: action)
+        let result = try await runProcess(
+            executable: PrivilegedHelper.osascriptPath,
+            arguments: arguments,
+            environment: [:],
+            onLine: onLine
+        )
+
+        if result.exitCode != 0 && !allowFailure {
+            throw ShellError.commandFailed(command: "admin: \(action.summary)", code: result.exitCode, output: result.output)
+        }
+
+        // Do not echo the whole helper program back into logs.
+        return ShellResult(command: "admin: \(action.summary)", output: result.output, exitCode: result.exitCode)
+    }
+
     // MARK: - Internals
 
     private func runProcess(
         executable: String,
         arguments: [String],
+        environment: [String: String],
         onLine: ((String) -> Void)?
     ) async throws -> ShellResult {
         try await withCheckedThrowingContinuation { continuation in
@@ -106,6 +134,7 @@ struct ShellExecutor: Sendable {
                     let result = try self.runProcessSync(
                         executable: executable,
                         arguments: arguments,
+                        environment: environment,
                         onLine: onLine
                     )
                     continuation.resume(returning: result)
@@ -119,11 +148,15 @@ struct ShellExecutor: Sendable {
     private func runProcessSync(
         executable: String,
         arguments: [String],
+        environment: [String: String],
         onLine: ((String) -> Void)?
     ) throws -> ShellResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if !environment.isEmpty {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        }
 
         let pipe = Pipe()
         process.standardOutput = pipe
