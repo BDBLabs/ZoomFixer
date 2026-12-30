@@ -33,9 +33,12 @@ def applescript_quoted_form(value):
 
 
 class HelperRun:
-    def __init__(self, hosts_path):
+    def __init__(self, hosts_path, stage_dir):
         self.script = HELPER.replace("HOSTS=/etc/hosts", "HOSTS=" + hosts_path)
         assert self.script != HELPER, "could not redirect HOSTS for the test"
+        redirected = self.script.replace("/private/var/root/zoomfixer-install", stage_dir + "/zoomfixer-install")
+        assert redirected != self.script, "could not redirect the install staging folder for the test"
+        self.script = redirected
 
     def __call__(self, *args):
         return subprocess.run(
@@ -49,7 +52,7 @@ class AdminHelperTests(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.hosts = os.path.join(self.dir, "hosts")
         self.canary = os.path.join(self.dir, "pwned")
-        self.run_helper = HelperRun(self.hosts)
+        self.run_helper = HelperRun(self.hosts, self.dir)
 
     def tearDown(self):
         shutil.rmtree(self.dir)
@@ -104,6 +107,14 @@ class AdminHelperTests(unittest.TestCase):
         self.assertEqual(res.returncode, 64)
         self.assertEqual(self.read_hosts(), "127.0.0.1 localhost\n0.0.0.0 zoom.us\n")
 
+    def test_removes_crlf_lines(self):
+        with open(self.hosts, "wb") as f:
+            f.write(b"127.0.0.1 localhost\r\n0.0.0.0 zoom.us\r\n")
+        res = self.run_helper("hosts-remove-lines", "0.0.0.0 zoom.us")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(self.hosts, "rb") as f:
+            self.assertEqual(f.read(), b"127.0.0.1 localhost\r\n")
+
     def test_line_not_present_leaves_file_unchanged(self):
         self.write_hosts("127.0.0.1 localhost\n")
         res = self.run_helper("hosts-remove-lines", "0.0.0.0 zoom.us")
@@ -136,8 +147,37 @@ class AdminHelperTests(unittest.TestCase):
 
     def test_firewall_allow_accepts_valid_paths(self):
         # The app is not installed here, so the helper validates and skips it.
-        res = self.run_helper("firewall-allow", "/Applications/Zoom Workplace.app", "/Applications/it's $(x).app")
+        res = self.run_helper("firewall-allow", "/Applications/Zoom Workplace.app", "/Applications/zoom it's $(x).app")
         self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_refuses_non_zoom_bundles(self):
+        for bad in ["/Applications/Safari.app", "/Applications/Utilities/Terminal.app", "/Applications/Zoom/Other.app"]:
+            self.assertEqual(self.run_helper("firewall-allow", bad).returncode, 64, bad)
+
+    def test_install_with_no_apps_to_remove_reaches_the_signature_check(self):
+        # With no bundles to remove, "$@" is empty after the shift. The helper
+        # must get past that and stop at the signature check (pkgutil is not
+        # on Linux, so it fails closed there), never at an unbound variable.
+        pkg = os.path.join(self.dir, "Zoom.pkg")
+        with open(pkg, "w") as f:
+            f.write("not a real package")
+        res = self.run_helper("install-zoom", pkg)
+        self.assertEqual(res.returncode, 64, res.stderr)
+        self.assertIn("not signed", res.stderr)
+        self.assertNotIn("unbound", res.stderr)
+        leftover = [n for n in os.listdir(self.dir) if n.startswith("zoomfixer-install")]
+        self.assertEqual(leftover, [], "the root-only staging folder was not cleaned up")
+
+    def test_install_checks_the_signature_before_removing_anything(self):
+        pkg = os.path.join(self.dir, "Zoom.pkg")
+        open(pkg, "w").close()
+        res = self.run_helper("install-zoom", pkg, "/Applications/Zoom.app")
+        self.assertEqual(res.returncode, 64)
+        self.assertIn("not signed", res.stderr)
+
+    def test_install_requires_zoom_signer(self):
+        self.assertIn("Developer ID Installer: Zoom Video Communications, Inc. (BJ4HAAB9B3)", HELPER)
+        self.assertIn('installer -pkg "$stage/Zoom.pkg"', HELPER, "must install the checked copy")
 
     def test_refuses_bad_package_paths(self):
         for bad in ["relative.pkg", "/tmp/../etc/x.pkg", "/tmp/zoom.dmg", "/does/not/exist.pkg"]:

@@ -15,7 +15,8 @@ enum AdminAction: Equatable {
     case allowInFirewall(apps: [String])
     /// Ask the interface to renew its DHCP lease.
     case renewDHCP(interface: String)
-    /// Remove old system-wide Zoom bundles, flush DNS, install the package,
+    /// Copy the package to a root-only folder, check it is signed by Zoom,
+    /// remove old system-wide Zoom bundles, flush DNS, install the package,
     /// reset bundle ownership and re-allow Zoom in the firewall.
     case installZoom(package: String, removeApps: [String])
 
@@ -120,10 +121,12 @@ struct PrivilegedHelper {
         value.range(of: #"^[a-z]{1,15}[0-9]{1,4}$"#, options: .regularExpression) != nil
     }
 
+    /// A Zoom app bundle (name starts with "zoom", any case) under /Applications.
     static func isApplicationsBundle(_ value: String) -> Bool {
         guard isSafeArgument(value), value.hasPrefix("/Applications/"), value.hasSuffix(".app") else { return false }
         let components = value.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
-        return !components.contains("..") && !components.contains(".") && !components.contains("")
+        guard !components.contains(".."), !components.contains("."), !components.contains("") else { return false }
+        return components.last.map { $0.lowercased().hasPrefix("zoom") } ?? false
     }
 
     static func isPackagePath(_ value: String) -> Bool {
@@ -157,6 +160,8 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 FW=/usr/libexec/ApplicationFirewall/socketfilterfw
 HOSTS=/etc/hosts
 ZOOM_APPS=("/Applications/zoom.us.app" "/Applications/Zoom.app" "/Applications/Zoom Workplace.app")
+# Zoom's Apple Developer ID. The installer package must be signed with it.
+ZOOM_PKG_SIGNER='Developer ID Installer: Zoom Video Communications, Inc. (BJ4HAAB9B3)'
 NL=$'\n'
 CR=$'\r'
 HOSTS_RE=$'^[ \t]*(0\\.0\\.0\\.0|127\\.[0-9.]+)[ \t]+([^#]*[ \t])?([A-Za-z0-9.-]*\\.)?zoom\\.us([ \t#]|$)'
@@ -169,10 +174,13 @@ no_breaks() {
   return 0
 }
 
+# A Zoom app bundle somewhere under /Applications (the name starts with
+# "zoom", any case, like the app's own `find -iname "zoom*.app"`).
 is_app_bundle() {
   no_breaks "$1" || return 1
   case "$1" in /Applications/*.app) ;; *) return 1 ;; esac
   case "$1/" in */../*|*/./*|*//*) return 1 ;; esac
+  case "${1##*/}" in [Zz][Oo][Oo][Mm]*.app) ;; *) return 1 ;; esac
   return 0
 }
 
@@ -201,7 +209,8 @@ case "$sub" in
     staged=$(mktemp "$HOSTS.zoomfixer.XXXXXX")
     trap 'rm -f "$staged"' EXIT
     status=0
-    grep -vxF -f <(printf '%s\n' "$@") "$HOSTS" > "$staged" || status=$?
+    # Match each line with and without a trailing CR, for CRLF hosts files.
+    grep -vxF -f <(for line in "$@"; do printf '%s\n%s\r\n' "$line" "$line"; done) "$HOSTS" > "$staged" || status=$?
     [ "$status" -le 1 ] || die "could not read $HOSTS"
     cp -p "$HOSTS" "$HOSTS.zoomfixer.bak"
     cat "$staged" > "$HOSTS"
@@ -231,15 +240,31 @@ case "$sub" in
     case "$pkg" in /*.pkg) ;; *) die "refusing package path" ;; esac
     case "$pkg/" in */../*) die "refusing package path" ;; esac
     [ -f "$pkg" ] || die "package not found"
-    for app in "$@"; do
-      is_app_bundle "$app" || die "refusing an app path outside /Applications"
-    done
-    for app in "$@"; do
-      rm -rf -- "$app"
-    done
+    if [ "$#" -gt 0 ]; then
+      for app in "$@"; do
+        is_app_bundle "$app" || die "refusing a non-Zoom app path or a path outside /Applications"
+      done
+    fi
+    # The download sits in a folder the user can write to. Copy it somewhere
+    # only root can write, then check Zoom's signature on that copy, so the
+    # package that is installed is the one that was checked.
+    stage=$(mktemp -d /private/var/root/zoomfixer-install.XXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    chmod 700 "$stage"
+    cp "$pkg" "$stage/Zoom.pkg"
+    signature=$(pkgutil --check-signature "$stage/Zoom.pkg") || die "installer package is not signed"
+    case "$signature" in
+      *"$ZOOM_PKG_SIGNER"*) ;;
+      *) die "installer package is not signed by Zoom" ;;
+    esac
+    if [ "$#" -gt 0 ]; then
+      for app in "$@"; do
+        rm -rf -- "$app"
+      done
+    fi
     dscacheutil -flushcache || true
     killall -HUP mDNSResponder || true
-    installer -pkg "$pkg" -target /
+    installer -pkg "$stage/Zoom.pkg" -target /
     for app in "${ZOOM_APPS[@]}"; do
       if [ -d "$app" ]; then
         chown -R root:wheel "$app"
