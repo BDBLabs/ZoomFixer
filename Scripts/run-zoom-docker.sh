@@ -18,8 +18,18 @@ if [ ! -f "${CONTEXT}/Dockerfile" ]; then
   exit 1
 fi
 
+# Always build so an older image (which ran VNC with no password) is never
+# reused. Docker's layer cache keeps this quick after the first build.
 log "Building image ${IMAGE}"
-docker image inspect "${IMAGE}" >/dev/null 2>&1 || docker build -t "${IMAGE}" "${CONTEXT}"
+docker build -t "${IMAGE}" "${CONTEXT}"
+
+# One password per launch unless you set VNC_PASSWORD yourself. Classic VNC
+# authentication only uses the first eight characters.
+if [ -z "${VNC_PASSWORD:-}" ]; then
+  VNC_PASSWORD="$(LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 8 || true)"
+fi
+[ -n "${VNC_PASSWORD}" ] || { log "Could not generate a VNC password."; exit 1; }
+export VNC_PASSWORD
 
 log "Stopping previous container (if any)"
 docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
@@ -27,11 +37,13 @@ docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 log "Starting sandbox container"
 docker run -d --rm \
   --name "${CONTAINER}" \
-  -p 5901:5901 \
-  -p 6080:6080 \
+  -e VNC_PASSWORD \
+  -p 127.0.0.1:5901:5901 \
+  -p 127.0.0.1:6080:6080 \
   -v zoomfixer_home:/home/zoomuser \
   "${IMAGE}"
 
-log "Container is running."
+log "Container is running. VNC and noVNC listen on this Mac only (127.0.0.1)."
 log "Connect via browser (noVNC): http://localhost:6080/vnc.html"
-log "Or VNC client: localhost:5901 (no password)"
+log "Or VNC client: localhost:5901"
+log "Password: ${VNC_PASSWORD}"

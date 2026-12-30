@@ -324,28 +324,10 @@ final class ZoomFixService: ObservableObject {
 
     // MARK: - Shared read-only detectors (preview and repair use the same rules)
 
-    private var zoomHostDomains: [String] {
-        [
-            "zoom.us", "us04web.zoom.us", "us02web.zoom.us",
-            "us06web.zoom.us", "us02ws.zoom.us", "us04ws.zoom.us",
-            "controlplane.zoom.us", "us04mon.zoom.us",
-            "us04stun1.zoom.us", "logcs.zoom.us"
-        ]
-    }
-
+    /// Same rule the privileged helper enforces, so preview and repair agree
+    /// on exactly which lines are touched.
     private func zoomBlockingHostLines(in contents: String) -> [String] {
-        contents.components(separatedBy: .newlines).filter { line in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.hasPrefix("#"), !trimmed.isEmpty else { return false }
-            let parts = trimmed.split(separator: " ").map(String.init)
-            guard parts.count >= 2 else { return false }
-            let ip = parts[0]
-            let isBlockEntry = ip == "0.0.0.0" || ip.hasPrefix("127.")
-            let hostsZoom = parts.dropFirst().contains { domain in
-                zoomHostDomains.contains(where: { domain.hasSuffix($0) })
-            }
-            return isBlockEntry && hostsZoom
-        }
+        contents.components(separatedBy: .newlines).filter(PrivilegedHelper.isZoomBlockingHostsLine)
     }
 
     private func zoomApplicationCandidates() -> [String] {
@@ -382,8 +364,6 @@ final class ZoomFixService: ObservableObject {
         let hostsPath = "/etc/hosts"
         let contents = try String(contentsOfFile: hostsPath, encoding: .utf8)
         let removed = zoomBlockingHostLines(in: contents)
-        var lines = contents.components(separatedBy: .newlines)
-        lines.removeAll { removed.contains($0) }
 
         if removed.isEmpty {
             await log("[hosts] No Zoom-blocking entries found in /etc/hosts")
@@ -393,13 +373,10 @@ final class ZoomFixService: ObservableObject {
         await log("[hosts] Found \(removed.count) blocking entry(s) — removing via admin:")
         for r in removed { await log("  - \(r)") }
 
-        let newContents = lines.joined(separator: "\n")
-        let escaped = newContents
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "'\\''")
-        let script = "bash -lc \"printf '%s' '\(escaped)' > /etc/hosts\""
-        try await shell.run(script, requireAdmin: true)
-        await log("[hosts] Blocking entries removed successfully")
+        // The helper removes exactly these lines and keeps a backup at
+        // /etc/hosts.zoomfixer.bak. Line text is passed as data, never as code.
+        try await shell.runAdmin(.removeHostsLines(Array(Set(removed)).sorted()))
+        await log("[hosts] Blocking entries removed successfully (backup: /etc/hosts.zoomfixer.bak)")
     }
 
     /// The macOS Application Firewall can be configured (e.g. by parental
@@ -431,24 +408,16 @@ final class ZoomFixService: ObservableObject {
             await log("[firewall] Zoom appears blocked — resetting firewall entries")
         }
 
-        // Whether blocked or not, ensure Zoom is explicitly unblocked/allowed
-        var cmds: [String] = []
-        for appPath in zoomBinaries {
-            if FileManager.default.fileExists(atPath: appPath) {
-                // Remove old entry then re-add as allowed
-                cmds.append("\(fwPath) --remove \"\(appPath)\" || true")
-                cmds.append("\(fwPath) --add \"\(appPath)\"")
-                cmds.append("\(fwPath) --unblockapp \"\(appPath)\" || true")
-            }
-        }
+        // Whether blocked or not, ensure Zoom is explicitly unblocked/allowed.
+        // The helper removes the old entry, re-adds it and unblocks it.
+        let installed = zoomBinaries.filter { FileManager.default.fileExists(atPath: $0) }
 
-        if cmds.isEmpty {
+        if installed.isEmpty {
             await log("[firewall] Zoom not yet installed; will re-run after install")
             return
         }
 
-        let script = "bash -lc '" + cmds.joined(separator: " && ") + "'"
-        try await shell.run(script, requireAdmin: true)
+        try await shell.runAdmin(.allowInFirewall(apps: installed))
         await log("[firewall] Zoom firewall entries updated")
     }
 
@@ -471,8 +440,12 @@ final class ZoomFixService: ObservableObject {
         await log("[network] Attempting DHCP renewal...")
 
         for iface in degradedInterfaces {
-            let renewCmd = "ipconfig set \(iface) DHCP"
-            let renewResult = try await shell.run(renewCmd, requireAdmin: true, allowFailure: true)
+            guard PrivilegedHelper.isInterfaceName(iface) else {
+                await log("[network][warn] Skipping unexpected interface name: \(iface)")
+                hadErrors = true
+                continue
+            }
+            let renewResult = try await shell.runAdmin(.renewDHCP(interface: iface), allowFailure: true)
             if renewResult.exitCode == 0 {
                 await log("[network] DHCP renewal issued for \(iface)")
             } else {
@@ -579,9 +552,9 @@ final class ZoomFixService: ObservableObject {
                 }
 
                 try await startDockerDaemonIfNeeded()
-                try await launchSandboxFlow()
+                let password = try await launchSandboxFlow()
                 await openSandboxUrl()
-                await setDockerStatus("Sandbox running. Open http://localhost:6080/vnc.html (noVNC) or VNC to localhost:5901.", running: false, installing: false, auto: false)
+                await setDockerStatus(Self.sandboxRunningMessage(password: password), running: false, installing: false, auto: false)
             } catch {
                 await log("[docker] \(error.localizedDescription)")
                 await setDockerStatus("Auto-setup failed: \(error.localizedDescription)", running: false, installing: false, auto: false)
@@ -596,14 +569,18 @@ final class ZoomFixService: ObservableObject {
             await setDockerStatus("Preparing Docker sandbox...", running: true)
 
             do {
-                try await launchSandboxFlow()
+                let password = try await launchSandboxFlow()
                 await openSandboxUrl()
-                await setDockerStatus("Sandbox running. Open http://localhost:6080/vnc.html (noVNC) or VNC to localhost:5901.", running: false)
+                await setDockerStatus(Self.sandboxRunningMessage(password: password), running: false)
             } catch {
                 await log("[docker] \(error.localizedDescription)")
                 await setDockerStatus("Docker sandbox failed: \(error.localizedDescription)", running: false)
             }
         }
+    }
+
+    static func sandboxRunningMessage(password: String) -> String {
+        "Sandbox running on this Mac only. Open http://localhost:6080/vnc.html (noVNC) or VNC to localhost:5901. Password: \(password)"
     }
 
     func checkDockerAvailability() {
@@ -641,13 +618,14 @@ final class ZoomFixService: ObservableObject {
         }
     }
 
-    private func launchSandboxFlow() async throws {
+    /// Builds and starts the sandbox. Returns the VNC password for this launch.
+    private func launchSandboxFlow() async throws -> String {
         try await ensureDockerAvailable()
         let context = try makeDockerContext()
         defer { try? FileManager.default.removeItem(at: context) }
 
         try await buildDockerImage(at: context)
-        try await runDockerContainer()
+        return try await runDockerContainer()
     }
 
     private func ensureDockerAvailable() async throws {
@@ -740,18 +718,33 @@ final class ZoomFixService: ObservableObject {
         await log("[docker] Image ready: zoomfixer-sandbox")
     }
 
-    private func runDockerContainer() async throws {
+    /// Starts the sandbox with VNC and noVNC published on 127.0.0.1 only and
+    /// protected by a password made fresh for this launch. The password is
+    /// handed to `docker run` through the environment (`-e VNC_PASSWORD` with
+    /// no value), so it never appears in the command line.
+    private func runDockerContainer() async throws -> String {
+        let password = Self.makeVNCPassword()
         let command = """
         docker ps -a --filter name=zoomfixer-sandbox --format '{{.Names}}' | grep -q zoomfixer-sandbox && docker rm -f zoomfixer-sandbox || true
-        docker run -d --rm --name zoomfixer-sandbox -p 5901:5901 -p 6080:6080 -v zoomfixer_home:/home/zoomuser zoomfixer-sandbox
+        docker run -d --rm --name zoomfixer-sandbox -e VNC_PASSWORD -p 127.0.0.1:5901:5901 -p 127.0.0.1:6080:6080 -v zoomfixer_home:/home/zoomuser zoomfixer-sandbox
         """
-        let result = try await shell.run(command, onLine: { [weak self] line in
+        let result = try await shell.run(command, environment: ["VNC_PASSWORD": password], onLine: { [weak self] line in
             Task { [weak self] in await self?.log("[docker] \(line)") }
         })
 
         if let containerID = result.output.split(separator: "\n").last, !containerID.isEmpty {
             await log("[docker] Container id: \(containerID)")
         }
+        await log("[docker] VNC/noVNC listen on localhost only. Password for this session: \(password)")
+        return password
+    }
+
+    /// Eight characters, because classic VNC authentication only uses the
+    /// first eight. Look-alike characters are left out so it is easy to type.
+    static func makeVNCPassword() -> String {
+        let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789")
+        var generator = SystemRandomNumberGenerator()
+        return String((0..<8).map { _ in alphabet.randomElement(using: &generator)! })
     }
 
     private var dockerfileContents: String {
@@ -795,7 +788,18 @@ final class ZoomFixService: ObservableObject {
         Xvfb :0 -screen 0 1280x800x24 &
         sleep 2
         fluxbox &
-        x11vnc -display :0 -forever -shared -rfbport 5901 -nopw &
+
+        # VNC always needs a password. Use the one passed in, or make one.
+        if [ -z "${VNC_PASSWORD:-}" ]; then
+          VNC_PASSWORD="$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 8)"
+          echo "Generated VNC password: ${VNC_PASSWORD}"
+        fi
+        mkdir -p /root/.vnc
+        x11vnc -storepasswd "${VNC_PASSWORD}" /root/.vnc/passwd >/dev/null
+        chmod 600 /root/.vnc/passwd
+        unset VNC_PASSWORD
+
+        x11vnc -display :0 -forever -shared -rfbport 5901 -rfbauth /root/.vnc/passwd &
         /usr/share/novnc/utils/launch.sh --vnc localhost:5901 --listen 6080 --forever &
 
         su - zoomuser -c "/usr/bin/zoom" &
@@ -854,11 +858,14 @@ final class ZoomFixService: ObservableObject {
         adminInstallationPaths = discoveredInstallations.filter { $0.path.hasPrefix("/Applications") }
         let userInstallations = discoveredInstallations.filter { !$0.path.hasPrefix("/Applications") }
 
-        if !userInstallations.isEmpty {
-            let joined = userInstallations.map { "\"\($0.path)\"" }.joined(separator: " ")
-            try await shell.run("rm -rf \(joined)", allowFailure: true)
-            for url in userInstallations {
+        // Remove user-level copies directly rather than building an rm command
+        // from paths that came out of `find`.
+        for url in userInstallations {
+            do {
+                try FileManager.default.removeItem(at: url)
                 await log("Removed \(url.lastPathComponent)")
+            } catch {
+                await log("[warn] Could not remove \(url.path): \(error.localizedDescription)")
             }
         }
 
@@ -896,40 +903,15 @@ final class ZoomFixService: ObservableObject {
 
         await updateProgress(nil, label: "Applying admin tasks")
 
-        var commands: [String] = []
-
-        if !adminInstallationPaths.isEmpty {
-            let joined = adminInstallationPaths.map { "\"\($0.path)\"" }.joined(separator: " ")
-            commands.append("rm -rf \(joined)")
+        // One fixed helper call: remove old /Applications bundles, flush DNS,
+        // install the package, reset ownership and re-allow Zoom in the
+        // firewall. Paths are passed as arguments and re-checked as root.
+        let removeApps = adminInstallationPaths.map(\.path).filter(PrivilegedHelper.isApplicationsBundle)
+        let skipped = adminInstallationPaths.map(\.path).filter { !PrivilegedHelper.isApplicationsBundle($0) }
+        for path in skipped {
+            await log("[warn] Not removing unexpected path with admin rights: \(path)")
         }
-
-        commands.append("dscacheutil -flushcache || true")
-        commands.append("killall -HUP mDNSResponder || true")
-        commands.append("installer -pkg \"\(installerURL.path)\" -target /")
-
-        let perms = """
-        for app in "/Applications/zoom.us.app" "/Applications/Zoom.app" "/Applications/Zoom Workplace.app"; do
-          if [ -d "$app" ]; then
-            chown -R root:wheel "$app" && chmod -R 755 "$app";
-          fi;
-        done
-        """
-        commands.append(perms)
-
-        // Re-unblock in firewall after fresh install
-        let fwPath = "/usr/libexec/ApplicationFirewall/socketfilterfw"
-        let fwUnblock = """
-        for app in "/Applications/zoom.us.app" "/Applications/Zoom.app" "/Applications/Zoom Workplace.app"; do
-          if [ -d "$app" ]; then
-            \(fwPath) --add "$app" 2>/dev/null || true
-            \(fwPath) --unblockapp "$app" 2>/dev/null || true
-          fi
-        done
-        """
-        commands.append(fwUnblock)
-
-        let script = "bash -lc 'set -e; \(commands.joined(separator: " && "))'"
-        try await shell.run(script, requireAdmin: true)
+        try await shell.runAdmin(.installZoom(package: installerURL.path, removeApps: removeApps))
         await log("Admin tasks completed (remove/install/permissions/DNS flush/firewall)")
     }
 
